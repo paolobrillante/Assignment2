@@ -24,6 +24,97 @@ void packInventory(int argc, char *argv[]){
     //           in, out - the open input and output files
     //return: nothing (errors are printed to stderr)
 
+    char *input = NULL;
+    char *output = NULL;
+    int sort = 0;
+    int collapse = 0;
+    int opt;
+
+    //main already ran getopt, so start it over
+    optind = 1;
+    opterr = 0;
+    while ((opt = getopt(argc, argv, ":i:o:scue:t:")) != -1){
+        if (opt == 'i'){
+            input = optarg;
+        }
+        else if (opt == 'o'){
+            output = optarg;
+        }
+        else if (opt == 's'){
+            sort = 1;
+        }
+        else if (opt == 'c'){
+            collapse = 1;
+        }
+        else if (opt == 'e' || opt == 't'){
+            fprintf(stderr, "Error: -%c can only be used with a .bin input file\n", opt);
+            return;
+        }
+        else if (opt == 'u'){
+            //usage is printed by main
+        }
+        else{
+            fprintf(stderr, "Error: bad option -%c\n", optopt);
+            return;
+        }
+    }
+    if (input == NULL || output == NULL){
+        fprintf(stderr, "Error: packInventory needs -i and -o\n");
+        return;
+    }
+
+    FILE *in = fopen(input, "r");
+    if (in == NULL){
+        fprintf(stderr, "Error: could not open %s\n", input);
+        return;
+    }
+
+    //read the whole log into the list before touching the output file
+    List list;
+    initList(&list);
+    int ok = readLog(in, &list);
+    fclose(in);
+    if (!ok){
+        freeList(&list);
+        return;
+    }
+
+    //sort first, then collapse (spec order of operations)
+    if (sort){
+        sortList(&list);
+    }
+    if (collapse && !collapseList(&list)){
+        fprintf(stderr, "Error: out of memory\n");
+        freeList(&list);
+        return;
+    }
+
+    if (list.count > MAX_RECORDS){
+        fprintf(stderr, "Error: %d records is more than the %d a .bin file can hold\n", list.count, MAX_RECORDS);
+        freeList(&list);
+        return;
+    }
+
+    FILE *out = fopen(output, "wb");
+    if (out == NULL){
+        fprintf(stderr, "Error: could not create %s\n", output);
+        freeList(&list);
+        return;
+    }
+    ok = writeBinary(out, &list);
+    if (fclose(out) != 0){
+        ok = 0;
+    }
+    if (!ok){
+        //don't leave half a file behind
+        fprintf(stderr, "Error: could not write %s\n", output);
+        remove(output);
+    }
+    else{
+        printf("Packed %d records into %s\n", list.count, output);
+    }
+
+    freeList(&list);
 }
 
 int readLog(FILE *in, List *list){
@@ -38,7 +129,54 @@ int readLog(FILE *in, List *list){
     //           rec - record parsed from the line
     //return: 1 if the log was read, 0 if the header was bad or memory ran out
 
-    return 0;
+    char line[LINE_SIZE];
+    int lineNum = 0;
+    int sawHeader = 0;
+
+    while (fgets(line, LINE_SIZE, in) != NULL){
+        lineNum++;
+
+        //a line longer than the buffer can't be valid, skip the rest of it
+        int tooLong = 0;
+        if (strchr(line, '\n') == NULL && !feof(in)){
+            tooLong = 1;
+            int c = fgetc(in);
+            while (c != '\n' && c != EOF){
+                c = fgetc(in);
+            }
+        }
+        trimNewline(line);
+
+        if (!tooLong && isBlank(line)){
+            continue;
+        }
+
+        //the first non-blank line has to be the header
+        if (!sawHeader){
+            if (tooLong || !checkHeader(line)){
+                fprintf(stderr, "Error: log file header is missing or malformed\n");
+                return 0;
+            }
+            sawHeader = 1;
+            continue;
+        }
+
+        Record rec;
+        if (tooLong || !parseLine(line, &rec)){
+            fprintf(stderr, "Warning: line %d is malformed, skipped\n", lineNum);
+            continue;
+        }
+        if (!addRecord(list, rec)){
+            fprintf(stderr, "Error: out of memory\n");
+            return 0;
+        }
+    }
+
+    if (!sawHeader){
+        fprintf(stderr, "Error: log file header is missing or malformed\n");
+        return 0;
+    }
+    return 1;
 }
 
 void trimNewline(char *line){
@@ -47,6 +185,11 @@ void trimNewline(char *line){
     //           len - length of the line
     //return: nothing
 
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')){
+        line[len - 1] = '\0';
+        len--;
+    }
 }
 
 int isBlank(char *line){
@@ -55,7 +198,12 @@ int isBlank(char *line){
     //           i - index into the line
     //return: 1 if blank, 0 if not
 
-    return 0;
+    for (int i = 0; line[i] != '\0'; i++){
+        if (!isspace((unsigned char)line[i])){
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int checkHeader(char *line){
