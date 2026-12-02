@@ -211,7 +211,7 @@ int checkHeader(char *line){
     //variables: line - first line of the log (newline already removed)
     //return: 1 if it is the header, 0 if not
 
-    return 0;
+    return strcmp(line, HEADER_LINE) == 0;
 }
 
 int parseLine(char *line, Record *rec){
@@ -224,7 +224,59 @@ int parseLine(char *line, Record *rec){
     //           skuLen, noteLen - lengths of the sku and note
     //return: 1 if the line is valid, 0 if it is malformed
 
-    return 0;
+    char *fields[5];
+    int count = 1;
+    fields[0] = line;
+
+    //cut the line at every '|'
+    for (int i = 0; line[i] != '\0'; i++){
+        if (line[i] == '|'){
+            if (count == 5){
+                return 0;    //too many fields
+            }
+            line[i] = '\0';
+            fields[count] = line + i + 1;
+            count++;
+        }
+    }
+    if (count != 5){
+        return 0;            //too few fields
+    }
+
+    if (!parseDateTime(fields[0], &(*rec).timestamp)){
+        return 0;
+    }
+    if (!parseEvent(fields[1], &(*rec).even)){
+        return 0;
+    }
+
+    size_t skuLen = strlen(fields[2]);
+    if (skuLen < 1 || skuLen > MAX_SKU_LEN){
+        return 0;
+    }
+
+    if (!parseQuantity(fields[3], &(*rec).quantity)){
+        return 0;
+    }
+    //ALERT events always have quantity 0
+    if (((*rec).even & TYPE_BITS) == ALERT && (*rec).quantity != 0){
+        return 0;
+    }
+
+    size_t noteLen = strlen(fields[4]);
+    if (noteLen < 1 || noteLen > MAX_NOTE_LEN){
+        return 0;
+    }
+
+    (*rec).sku = fields[2];
+    //a single hyphen means no note, stored as an empty note
+    if (strcmp(fields[4], "-") == 0){
+        (*rec).note = fields[4] + 1;
+    }
+    else{
+        (*rec).note = fields[4];
+    }
+    return 1;
 }
 
 int parseDateTime(char *text, unsigned int *timestamp){
