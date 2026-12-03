@@ -16,13 +16,6 @@
 #define BY_NAME  0     // A to Z by SKU
 #define BY_MOVED 1     // biggest "moved" first, ties A to Z
 
-// the combined totals for one SKU, built up from all of its events
-typedef struct {
-    char sku[MAX_SKU_LEN + 1];
-    long net;      // IN adds, OUT subtracts, ADJ as is
-    long moved;    // IN + OUT + ADJ (45 + 10 - 2 = 53 in the spec)
-} SkuTotals;
-
 //HELPERS
 
 static int readBytes(FILE *fp, unsigned char *buf, size_t n){
