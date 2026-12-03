@@ -1,8 +1,8 @@
 /* readInv.c
  *
- * Author: <TODO: your name here>
- * Lab instructor: <TODO: Your lab instructor's name here>
- * Lecture instructor: <TODO: Your lecture instructor's name here>
+ * Author: Paolo Brillante
+ * Lab instructor: Sajid Khan
+ * Lecture instructor: Ardy RD
  */
 
 #include <stdio.h>

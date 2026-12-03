@@ -30,7 +30,7 @@ void packInventory(int argc, char *argv[]){
     int collapse = 0;
     int opt;
 
-    //main already ran getopt, so start it over
+    //main should run getopt, so start it over
     optind = 1;
     opterr = 0;
     while ((opt = getopt(argc, argv, ":i:o:scue:t:")) != -1){
@@ -51,7 +51,7 @@ void packInventory(int argc, char *argv[]){
             return;
         }
         else if (opt == 'u'){
-            //usage is printed by main
+            //usage should be printed by main
         }
         else{
             fprintf(stderr, "Error: bad option -%c\n", optopt);
