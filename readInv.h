@@ -1,8 +1,8 @@
 /* readInv.h
  *
- * Author: <TODO: your name here>
- * Lab instructor: <TODO: Your lab instructor's name here>
- * Lecture instructor: <TODO: Your lecture instructor's name here>
+ * Author: Paolo Brillante
+ * Lab instructor: Sajid Khan
+ * Lecture instructor: Ardy RD
  */
 
 #ifndef readInv_h
@@ -11,7 +11,6 @@
 #include <stdio.h>
 #include "sharedInv.h"
 
-/* Event byte layout (sharedInv.h doesn't define these) */
 #define EV_TYPE_MASK     0x03   /* bits 0-1: IN/OUT/ADJ/ALERT */
 #define EV_FLAG_BIT      0x04   /* bit 2: flagged for review  */
 #define EV_RUN_BIT       0x08   /* bit 3: collapsed run       */
