@@ -112,3 +112,100 @@ static int readOneRecord(FILE *fp, Record *r)
     return 0;
 }
 
+// Frees every sku, every note, and the array itself
+void freeRecords(RecordArray *arr)
+{
+    size_t i;
+
+    for (i = 0; i < arr->count; i++) {
+        free(arr->recs[i].sku);
+        free(arr->recs[i].note);
+    }
+    free(arr->recs);
+
+    arr->recs  = NULL;
+    arr->count = 0;
+    arr->cap   = 0;
+}
+
+/* Reads a whole .bin file into arr.
+ * Returns 0 if it worked, -1 if anything went wrong.
+ * If it returns -1, nothing is left allocated. */
+int loadRecords(const char *path, RecordArray *arr)
+{
+    FILE *fp;
+    unsigned char header[BIN_HEADER_SIZE];
+    size_t expected;
+    size_t i;
+    size_t newCap;
+    Record *bigger;
+
+    arr->recs  = NULL;
+    arr->count = 0;
+    arr->cap   = 0;
+
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        perror(path);
+        return -1;
+    }
+
+    if (readBytes(fp, header, BIN_HEADER_SIZE) == 0) {
+        fprintf(stderr, "%s: file too short for a header\n", path);
+        fclose(fp);
+        return -1;
+    }
+
+    // bytes 0-3 = "INVP", byte 4 = version, bytes 5-6 = count, byte 7 = flag
+    if (memcmp(header, INVP, 4) != 0 || header[4] != VERSION || header[7] != 0) {
+        fprintf(stderr, "%s: not a valid packed inventory file\n", path);
+        fclose(fp);
+        return -1;
+    }
+
+    expected = ((size_t)header[5] << 8) | header[6];
+
+    for (i = 0; i < expected; i++) {
+
+        // array full? make it twice as big
+        if (arr->count == arr->cap) {
+            if (arr->cap == 0) {
+                newCap = INIT_SIZE;
+            } else {
+                newCap = arr->cap * 2;
+            }
+            bigger = realloc(arr->recs, newCap * sizeof(Record));
+            if (bigger == NULL) {
+                fprintf(stderr, "out of memory\n");
+                freeRecords(arr);
+                fclose(fp);
+                return -1;
+            }
+            arr->recs = bigger;
+            arr->cap  = newCap;
+        }
+
+        if (readOneRecord(fp, &arr->recs[arr->count]) != 0) {
+            fprintf(stderr, "%s: corrupt or truncated file (record %lu)\n",
+                    path, (unsigned long)(i + 1));
+            freeRecords(arr);
+            fclose(fp);
+            return -1;
+        }
+        arr->count++;
+    }
+
+    // nothing should be left after the last record
+    if (fgetc(fp) != EOF) {
+        fprintf(stderr, "%s: unexpected data after last record\n", path);
+        freeRecords(arr);
+        fclose(fp);
+        return -1;
+    }
+
+    fclose(fp);
+    return 0;
+}
+
+
+
