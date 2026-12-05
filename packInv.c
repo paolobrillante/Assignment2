@@ -369,8 +369,35 @@ int parseEvent(char *text, unsigned char *event){
     //           type - IN, OUT, ADJ or ALERT
     //return: 1 if valid, 0 if not
 
-    return 0;
-}
+    size_t len = strlen(text);
+    int flagged = 0;
+    if (len > 1 && text[len - 1] == '*'){
+        flagged = 1;
+        text[len - 1] = '\0';
+    }
+
+    int type;
+    if (strcmp(text, "IN") == 0){
+        type = IN;
+    }
+    else if (strcmp(text, "OUT") == 0){
+        type = OUT;
+    }
+    else if (strcmp(text, "ADJ") == 0){
+        type = ADJ;
+    }
+    else if (strcmp(text, "ALERT") == 0){
+        type = ALERT;
+    }
+    else{
+        return 0;
+    }
+
+    *event = (unsigned char)type;
+    if (flagged){
+        *event = *event | FLAG_BIT;
+    }
+    return 1;
 
 int parseQuantity(char *text, char *quantity){
     //purpose: turn the quantity field into a signed 8 bit number
@@ -381,7 +408,35 @@ int parseQuantity(char *text, char *quantity){
     //           value - the number so far
     //return: 1 if it is a whole number from -128 to 127, 0 if not
 
-    return 0;
+    int i = 0;
+    int negative = 0;
+    long value = 0;
+
+    if (text[0] == '-'){
+        negative = 1;
+        i = 1;
+    }
+    if (text[i] == '\0'){
+        return 0;    //no digits
+    }
+    for (; text[i] != '\0'; i++){
+        if (!isdigit((unsigned char)text[i])){
+            return 0;
+        }
+        value = value * 10 + (text[i] - '0');
+        if (value > 1000){
+            return 0;    //way out of range, stop before it can overflow
+        }
+    }
+    if (negative){
+        value = -value;
+    }
+    if (value < MIN_QUANTITY || value > MAX_QUANTITY){
+        return 0;
+    }
+
+    *quantity = (char)value;
+    return 1;
 }
 
 void initList(List *list){
@@ -389,6 +444,9 @@ void initList(List *list){
     //variables: list - the list
     //return: nothing
 
+    (*list).head = NULL;
+    (*list).tail = NULL;
+    (*list).count = 0;
 }
 
 char *copyString(char *text){
@@ -397,7 +455,11 @@ char *copyString(char *text){
     //           copy - the new string
     //return: the copy, or NULL if malloc failed
 
-    return NULL;
+    char *copy = malloc(strlen(text) + 1);
+    if (copy != NULL){
+        strcpy(copy, text);
+    }
+    return copy;
 }
 
 int addRecord(List *list, Record rec){
@@ -407,7 +469,30 @@ int addRecord(List *list, Record rec){
     //           node - the new node
     //return: 1 if added, 0 if malloc failed
 
-    return 0;
+    Node *node = malloc(sizeof(Node));
+    if (node == NULL){
+        return 0;
+    }
+    (*node).rec = rec;
+    (*node).rec.sku = copyString(rec.sku);
+    (*node).rec.note = copyString(rec.note);
+    (*node).next = NULL;
+    if ((*node).rec.sku == NULL || (*node).rec.note == NULL){
+        free((*node).rec.sku);
+        free((*node).rec.note);
+        free(node);
+        return 0;
+    }
+
+    if ((*list).tail == NULL){
+        (*list).head = node;
+    }
+    else{
+        (*(*list).tail).next = node;
+    }
+    (*list).tail = node;
+    (*list).count++;
+    return 1;
 }
 
 void freeList(List *list){
@@ -417,6 +502,16 @@ void freeList(List *list){
     //           next - node after it
     //return: nothing
 
+    Node *cur = (*list).head;
+    while (cur != NULL){
+        Node *next = (*cur).next;
+        free((*cur).rec.sku);
+        free((*cur).rec.note);
+        free(cur);
+        cur = next;
+    }
+    initList(list);
+
 }
 
 void sortList(List *list){
@@ -424,6 +519,15 @@ void sortList(List *list){
     //variables: list - the list
     //           cur - used to find the new tail
     //return: nothing
+
+    (*list).head = mergeSort((*list).head);
+
+    //the tail moved, walk to the end to find it
+    Node *cur = (*list).head;
+    (*list).tail = NULL;
+    while (cur != NULL){
+        (*list).tail = cur;
+        cur = (*cur).next;
 
 }
 
@@ -434,7 +538,21 @@ Node *mergeSort(Node *head){
     //           second - first node of the second half
     //return: first node of the sorted list
 
-    return NULL;
+    if (head == NULL || (*head).next == NULL){
+        return head;
+    }
+
+    //fast moves 2 for every 1 slow moves, so slow stops in the middle
+    Node *slow = head;
+    Node *fast = (*head).next;
+    while (fast != NULL && (*fast).next != NULL){
+        slow = (*slow).next;
+        fast = (*(*fast).next).next;
+    }
+    Node *second = (*slow).next;
+    (*slow).next = NULL;
+
+    return mergeLists(mergeSort(head), mergeSort(second));
 }
 
 Node *mergeLists(Node *a, Node *b){
@@ -444,7 +562,28 @@ Node *mergeLists(Node *a, Node *b){
     //           end - last node of the result so far
     //return: first node of the merged list
 
-    return NULL;
+    Node start;
+    Node *end = &start;
+
+    while (a != NULL && b != NULL){
+        //<= keeps equal timestamps in their original order
+        if ((*a).rec.timestamp <= (*b).rec.timestamp){
+            (*end).next = a;
+            a = (*a).next;
+        }
+        else{
+            (*end).next = b;
+            b = (*b).next;
+        }
+        end = (*end).next;
+    }
+    if (a != NULL){
+        (*end).next = a;
+    }
+    else{
+        (*end).next = b;
+    }
+    return start.next;
 }
 
 int sameEvent(Record *a, Record *b){
@@ -457,16 +596,16 @@ int sameEvent(Record *a, Record *b){
 }
 
 int collapseList(List *list){
-    //purpose: merge runs of matching records next to each other into one record
-    //         (at most 255 per record). The run count goes in front of the note.
-    //variables: list - the list
-    //           cur - first node of the run
-    //           next - node being compared with cur
-    //           run - number of events in the run so far
-    //           note - the new note (count byte + old note)
-    //return: 1 if done, 0 if malloc failed
+    //purpose: check if two records can be collapsed together
+    //         (same date, event, flag, sku, quantity and note)
+    //variables: a, b - the records
+    //return: 1 if they match, 0 if not
 
-    return 0;
+    return (*a).timestamp / 86400 == (*b).timestamp / 86400
+        && (*a).even == (*b).even
+        && (*a).quantity == (*b).quantity
+        && strcmp((*a).sku, (*b).sku) == 0
+        && strcmp((*a).note, (*b).note) == 0;
 }
 
 void writeU16(FILE *out, unsigned int value){
@@ -475,6 +614,8 @@ void writeU16(FILE *out, unsigned int value){
     //           value - number to write
     //return: nothing
 
+    fputc((value >> 8) & 0xFF, out);
+    fputc(value & 0xFF, out);
 }
 
 void writeU32(FILE *out, unsigned int value){
@@ -483,6 +624,10 @@ void writeU32(FILE *out, unsigned int value){
     //           value - number to write
     //return: nothing
 
+    fputc((value >> 24) & 0xFF, out);
+    fputc((value >> 16) & 0xFF, out);
+    fputc((value >> 8) & 0xFF, out);
+    fputc(value & 0xFF, out);
 }
 
 int writeBinary(FILE *out, List *list){
@@ -493,5 +638,27 @@ int writeBinary(FILE *out, List *list){
     //           skuLen, noteLen - lengths written before the sku and note
     //return: 1 if everything was written, 0 if there was a write error
 
-    return 0;
+    //header: INVP, version, record count, version flag
+    fwrite(INVP, 1, 4, out);
+    fputc(VERSION, out);
+    writeU16(out, (unsigned int)(*list).count);
+    fputc(0, out);
+
+    Node *cur = (*list).head;
+    while (cur != NULL){
+        size_t skuLen = strlen((*cur).rec.sku);
+        size_t noteLen = strlen((*cur).rec.note);
+
+        writeU32(out, (*cur).rec.timestamp);
+        fputc((*cur).rec.even, out);
+        fputc((unsigned char)(*cur).rec.quantity, out);
+        fputc((int)skuLen, out);
+        fwrite((*cur).rec.sku, 1, skuLen, out);
+        fputc((int)noteLen, out);
+        fwrite((*cur).rec.note, 1, noteLen, out);
+
+        cur = (*cur).next;
+    }
+
+    return !ferror(out);
 }
