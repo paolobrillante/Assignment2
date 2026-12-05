@@ -1,9 +1,18 @@
-CC     = gcc
+CC = gcc
 CFLAGS = -Wall -std=c99
 
-test: testing/test_readInv.c readInv.c readInv.h
-	$(CC) $(CFLAGS) -I. -o testing/test_readInv testing/test_readInv.c readInv.c
-	./testing/test_readInv
+#default rule
+main: main.o packInv.o readInv.o
+	$(CC) $(CFLAGS) -o main main.o packInv.o readInv.o
+
+main.o: main.c sharedInv.h packInv.h readInv.h
+	$(CC) $(CFLAGS) -c main.c
+
+packInv.o: packInv.c packInv.h sharedInv.h
+	$(CC) $(CFLAGS) -c packInv.c
+
+readInv.o: readInv.c readInv.h sharedInv.h
+	$(CC) $(CFLAGS) -c readInv.c
 
 clean:
-	rm -f testing/test_readInv tmp_test.bin tmp_report.txt
+	rm -f main *.o testing/testInv testing/*.o testing/out/*
