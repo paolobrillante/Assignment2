@@ -288,7 +288,37 @@ int parseDateTime(char *text, unsigned int *timestamp){
     //           day, month, year, hour, min, sec - the parts of the date
     //return: 1 if the date and time are valid, 0 if not
 
-    return 0;
+    char *pattern = "dd/dd/dd dd:dd:dd";
+    if (strlen(text) != strlen(pattern)){
+        return 0;
+    }
+    for (int i = 0; pattern[i] != '\0'; i++){
+        if (pattern[i] == 'd'){
+            if (!isdigit((unsigned char)text[i])){
+                return 0;
+            }
+        }
+        else if (text[i] != pattern[i]){
+            return 0;
+        }
+    }
+
+    int day = (text[0] - '0') * 10 + (text[1] - '0');
+    int month = (text[3] - '0') * 10 + (text[4] - '0');
+    int year = 2000 + (text[6] - '0') * 10 + (text[7] - '0');
+    int hour = (text[9] - '0') * 10 + (text[10] - '0');
+    int min = (text[12] - '0') * 10 + (text[13] - '0');
+    int sec = (text[15] - '0') * 10 + (text[16] - '0');
+
+    if (month < 1 || month > 12 || day < 1 || day > daysInMonth(month, year)){
+        return 0;
+    }
+    if (hour > 23 || min > 59 || sec > 59){
+        return 0;
+    }
+
+    *timestamp = toUnixTime(year, month, day, hour, min, sec);
+    return 1;
 }
 
 int daysInMonth(int month, int year){
@@ -298,7 +328,11 @@ int daysInMonth(int month, int year){
     //           days - days in each month of a normal year
     //return: days in that month
 
-    return 0;
+    int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)){
+        return 29;
+    }
+    return days[month - 1];
 }
 
 unsigned int toUnixTime(int year, int month, int day, int hour, int min, int sec){
@@ -309,7 +343,21 @@ unsigned int toUnixTime(int year, int month, int day, int hour, int min, int sec
     //           y, m - loop counters for years and months
     //return: the unix timestamp
 
-    return 0;
+    unsigned long days = 0;
+    for (int y = 1970; y < year; y++){
+        if ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0){
+            days = days + 366;
+        }
+        else{
+            days = days + 365;
+        }
+    }
+    for (int m = 1; m < month; m++){
+        days = days + daysInMonth(m, year);
+    }
+    days = days + day - 1;
+
+    return (unsigned int)(days * 86400 + hour * 3600 + min * 60 + sec);
 }
 
 int parseEvent(char *text, unsigned char *event){
