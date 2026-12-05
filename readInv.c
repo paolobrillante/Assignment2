@@ -1,415 +1,567 @@
 /* readInv.c
  *
- * Author: Paolo Brillante
- * Lab instructor: Sajid Khan
- * Lecture instructor: Ardy RD
+ * Author: <TODO: your name here>
+ * Lab instructor: <TODO: Your lab instructor's name here>
+ * Lecture instructor: <TODO: Your lecture instructor's name here>
  */
+
+#define _POSIX_C_SOURCE 200809L    //for getopt with -std=c99
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "readInv.h"
 #include "sharedInv.h"
 
-// which order to sort in
-#define BY_NAME  0     // A to Z by SKU
-#define BY_MOVED 1     // biggest "moved" first, ties A to Z
+void readInventory(int argc, char *argv[]){
+    //purpose: read the -i .bin file and write a report to the -o .log file
+    //variables: opt - option returned by getopt
+    //           input, output - file names from -i and -o
+    //           type - event type from -e, or ALL_TYPES
+    //           top - N from -t, or -1 for no limit
+    //           arr - records loaded from the file
+    //           in, out - the open input and output files
+    //return: nothing (errors are printed to stderr)
 
-// the combined totals for one SKU, built up from all of its events
-typedef struct {
-    char sku[MAX_SKU_LEN + 1];
-    long net;      // IN adds, OUT subtracts, ADJ as is
-    long moved;    // IN + OUT + ADJ (45 + 10 - 2 = 53 in the spec)
-} SkuTotals;
+    char *input = NULL;
+    char *output = NULL;
+    int type = ALL_TYPES;
+    int top = -1;
+    int opt;
 
-//HELPERS
+    //main already ran getopt, so start it over
+    optind = 1;
+    opterr = 0;
+    while ((opt = getopt(argc, argv, ":i:o:scue:t:")) != -1){
+        if (opt == 'i'){
+            input = optarg;
+        }
+        else if (opt == 'o'){
+            output = optarg;
+        }
+        else if (opt == 'e'){
+            type = parseType(optarg);
+            if (type == -1){
+                fprintf(stderr, "Error: -e must be IN, OUT, ADJ or ALERT\n");
+                return;
+            }
+        }
+        else if (opt == 't'){
+            top = parseTop(optarg);
+            if (top == -1){
+                fprintf(stderr, "Error: -t must be a whole number of 1 or more\n");
+                return;
+            }
+        }
+        else if (opt == 's' || opt == 'c'){
+            fprintf(stderr, "Error: -%c can only be used with a .log input file\n", opt);
+            return;
+        }
+        else if (opt == 'u'){
+            //usage is printed by main
+        }
+        else{
+            fprintf(stderr, "Error: bad option -%c\n", optopt);
+            return;
+        }
+    }
+    if (input == NULL || output == NULL){
+        fprintf(stderr, "Error: readInventory needs -i and -o\n");
+        return;
+    }
 
-static int readBytes(FILE *fp, unsigned char *buf, size_t n){
-    return fread(buf, 1, n, fp) == n;
+    FILE *in = fopen(input, "rb");
+    if (in == NULL){
+        fprintf(stderr, "Error: could not open %s\n", input);
+        return;
+    }
+
+    //load everything first so a corrupt file never makes a report
+    RecordArray arr;
+    initArray(&arr);
+    int ok = loadRecords(in, &arr);
+    fclose(in);
+    if (!ok){
+        freeArray(&arr);
+        return;
+    }
+
+    FILE *out = fopen(output, "w");
+    if (out == NULL){
+        fprintf(stderr, "Error: could not create %s\n", output);
+        freeArray(&arr);
+        return;
+    }
+    ok = writeReport(out, &arr, type, top);
+    if (fclose(out) != 0){
+        ok = 0;
+    }
+    if (!ok){
+        fprintf(stderr, "Error: could not write %s\n", output);
+        remove(output);
+    }
+    else{
+        printf("Report for %d records written to %s\n", arr.count, output);
+    }
+
+    freeArray(&arr);
 }
 
-// how many events one record stands for
-static long eventCount(const Record *r){
-    if (r->even & EV_RUN_BIT){
-        return (unsigned char)r->note[0];
+int readU16(FILE *in, unsigned int *value){
+    //purpose: read 2 big-endian bytes
+    //variables: in - the file
+    //           value - where the number goes
+    //           hi, lo - the two bytes
+    //return: 1 if read, 0 if the file ended
+
+    int hi = fgetc(in);
+    int lo = fgetc(in);
+    if (hi == EOF || lo == EOF){
+        return 0;
+    }
+    *value = ((unsigned int)hi << 8) | (unsigned int)lo;
+    return 1;
+}
+
+int readU32(FILE *in, unsigned int *value){
+    //purpose: read 4 big-endian bytes
+    //variables: in - the file
+    //           value - where the number goes
+    //           i - byte counter
+    //           c - byte just read
+    //return: 1 if read, 0 if the file ended
+
+    *value = 0;
+    for (int i = 0; i < 4; i++){
+        int c = fgetc(in);
+        if (c == EOF){
+            return 0;
+        }
+        *value = (*value << 8) | (unsigned int)c;
     }
     return 1;
 }
 
-//READING
+int readString(FILE *in, int len, char **text){
+    //purpose: read len bytes into a new '\0' terminated string
+    //variables: in - the file
+    //           len - number of bytes to read
+    //           text - where the new string goes (NULL if it fails)
+    //return: 1 if read, 0 if the file ended, the bytes had a '\0' in them,
+    //        or malloc failed
 
-/* Reads ONE record from the file into r.
- * Returns 0 if it worked, -1 if anything went wrong.
- * If it returns -1, nothing is left allocated. */
-static int readOneRecord(FILE *fp, Record *r)
-{
-    unsigned char header[7];   // 4 timestamp + 1 event + 1 quantity + 1 sku length
-    unsigned char eventByte;
-    unsigned char noteLen;
-    unsigned int  skuLen;
-    unsigned int  timestamp;
-    char *sku;
-    char *note;
-
-    // STEP 1: read the 7 fixed bytes
-    if (readBytes(fp, header, 7) == 0) {
-        return -1;
+    *text = malloc(len + 1);
+    if (*text == NULL){
+        return 0;
     }
-
-    // STEP 2: get the values (the file is big-endian)
-    timestamp = ((unsigned int)header[0] << 24) |
-                ((unsigned int)header[1] << 16) |
-                ((unsigned int)header[2] << 8)  |
-                 (unsigned int)header[3];
-    eventByte = header[4];
-    skuLen    = header[6];
-
-    // STEP 3: check the values before using them
-    if ((eventByte & EV_RESERVED_MASK) != 0) {
-        return -1;
+    if (fread(*text, 1, len, in) != (size_t)len || memchr(*text, '\0', len) != NULL){
+        free(*text);
+        *text = NULL;
+        return 0;
     }
-    if (skuLen < 1 || skuLen > MAX_SKU_LEN) {
-        return -1;
-    }
-
-    // STEP 4: read the SKU (+1 for the '\0')
-    sku = malloc(skuLen + 1);
-    if (sku == NULL) {
-        return -1;
-    }
-    if (readBytes(fp, (unsigned char *)sku, skuLen) == 0) {
-        free(sku);
-        return -1;
-    }
-    sku[skuLen] = '\0';
-
-    // STEP 5: read the note length, then the note
-    if (readBytes(fp, &noteLen, 1) == 0) {
-        free(sku);
-        return -1;
-    }
-    note = malloc((size_t)noteLen + 1);
-    if (note == NULL) {
-        free(sku);
-        return -1;
-    }
-    if (noteLen > 0 && readBytes(fp, (unsigned char *)note, noteLen) == 0) {
-        free(sku);
-        free(note);
-        return -1;
-    }
-    note[noteLen] = '\0';
-
-    // STEP 6: a collapsed record needs a count of at least 1
-    if ((eventByte & EV_RUN_BIT) != 0) {
-        if (noteLen < 1 || (unsigned char)note[0] < 1) {
-            free(sku);
-            free(note);
-            return -1;
-        }
-    }
-
-    // STEP 7: all good, fill in the record
-    r->timestamp = timestamp;
-    r->even      = eventByte;
-    r->quantity  = (char)header[5];
-    r->sku       = sku;
-    r->note      = note;
-    return 0;
+    (*text)[len] = '\0';
+    return 1;
 }
 
-// Frees every sku, every note, and the array itself
-void freeRecords(RecordArray *arr)
-{
-    size_t i;
+int readHeader(FILE *in, unsigned int *count){
+    //purpose: read and check the 8 byte header
+    //variables: in - the file
+    //           count - where the record count goes
+    //           magic - the first 4 bytes
+    //           version, flag - version byte and version flag byte
+    //return: 1 if the header is valid, 0 if not
 
-    for (i = 0; i < arr->count; i++) {
-        free(arr->recs[i].sku);
-        free(arr->recs[i].note);
+    char magic[4];
+    if (fread(magic, 1, 4, in) != 4 || memcmp(magic, INVP, 4) != 0){
+        return 0;
     }
-    free(arr->recs);
-
-    arr->recs  = NULL;
-    arr->count = 0;
-    arr->cap   = 0;
+    int version = fgetc(in);
+    if (version != VERSION){
+        return 0;
+    }
+    if (!readU16(in, count)){
+        return 0;
+    }
+    int flag = fgetc(in);
+    if (flag != 0){
+        return 0;
+    }
+    return 1;
 }
 
-/* Reads a whole .bin file into arr.
- * Returns 0 if it worked, -1 if anything went wrong.
- * If it returns -1, nothing is left allocated. */
-int loadRecords(const char *path, RecordArray *arr)
-{
-    FILE *fp;
-    unsigned char header[BIN_HEADER_SIZE];
-    size_t expected;
-    size_t i;
-    size_t newCap;
-    Record *bigger;
+int readRecord(FILE *in, Record *rec){
+    //purpose: read one record and check it
+    //variables: in - the file
+    //           rec - record to fill in (sku and note are malloc'd)
+    //           event, quantity, skuLen, noteLen - bytes read from the file
+    //return: 1 if the record is valid, 0 if the file is corrupt
 
-    arr->recs  = NULL;
-    arr->count = 0;
-    arr->cap   = 0;
+    (*rec).sku = NULL;
+    (*rec).note = NULL;
 
-    fp = fopen(path, "rb");
-    if (fp == NULL) {
-        perror(path);
-        return -1;
+    if (!readU32(in, &(*rec).timestamp)){
+        return 0;
+    }
+    int event = fgetc(in);
+    int quantity = fgetc(in);
+    int skuLen = fgetc(in);
+    if (event == EOF || quantity == EOF || skuLen == EOF){
+        return 0;
+    }
+    //reserved bits must be zero
+    if ((event & RESERVED_BITS) != 0){
+        return 0;
+    }
+    if (skuLen < 1 || skuLen > MAX_SKU_LEN){
+        return 0;
+    }
+    (*rec).even = (unsigned char)event;
+    (*rec).quantity = (char)quantity;
+
+    if (!readString(in, skuLen, &(*rec).sku)){
+        return 0;
     }
 
-    if (readBytes(fp, header, BIN_HEADER_SIZE) == 0) {
-        fprintf(stderr, "%s: file too short for a header\n", path);
-        fclose(fp);
-        return -1;
+    int noteLen = fgetc(in);
+    if (noteLen == EOF){
+        free((*rec).sku);
+        (*rec).sku = NULL;
+        return 0;
     }
-
-    // bytes 0-3 = "INVP", byte 4 = version, bytes 5-6 = count, byte 7 = flag
-    if (memcmp(header, INVP, 4) != 0 || header[4] != VERSION || header[7] != 0) {
-        fprintf(stderr, "%s: not a valid packed inventory file\n", path);
-        fclose(fp);
-        return -1;
+    //a single event's note is at most 254, a run also needs its count byte
+    if ((event & RUN_BIT) == 0 && noteLen > MAX_NOTE_LEN){
+        free((*rec).sku);
+        (*rec).sku = NULL;
+        return 0;
     }
-
-    expected = ((size_t)header[5] << 8) | header[6];
-
-    for (i = 0; i < expected; i++) {
-
-        // array full? make it twice as big
-        if (arr->count == arr->cap) {
-            if (arr->cap == 0) {
-                newCap = INIT_SIZE;
-            } else {
-                newCap = arr->cap * 2;
-            }
-            bigger = realloc(arr->recs, newCap * sizeof(Record));
-            if (bigger == NULL) {
-                fprintf(stderr, "out of memory\n");
-                freeRecords(arr);
-                fclose(fp);
-                return -1;
-            }
-            arr->recs = bigger;
-            arr->cap  = newCap;
-        }
-
-        if (readOneRecord(fp, &arr->recs[arr->count]) != 0) {
-            fprintf(stderr, "%s: corrupt or truncated file (record %lu)\n",
-                    path, (unsigned long)(i + 1));
-            freeRecords(arr);
-            fclose(fp);
-            return -1;
-        }
-        arr->count++;
+    if ((event & RUN_BIT) != 0 && noteLen < 1){
+        free((*rec).sku);
+        (*rec).sku = NULL;
+        return 0;
     }
-
-    // nothing should be left after the last record
-    if (fgetc(fp) != EOF) {
-        fprintf(stderr, "%s: unexpected data after last record\n", path);
-        freeRecords(arr);
-        fclose(fp);
-        return -1;
+    //(readString also rejects a run count of 0, since that is a '\0' byte)
+    if (!readString(in, noteLen, &(*rec).note)){
+        free((*rec).sku);
+        (*rec).sku = NULL;
+        return 0;
     }
-
-    fclose(fp);
-    return 0;
+    return 1;
 }
 
-//REPORT
+int loadRecords(FILE *in, RecordArray *arr){
+    //purpose: read the whole .bin file into the array
+    //variables: in - the open .bin file
+    //           arr - array to fill
+    //           count - record count from the header
+    //           i - record number
+    //           rec - record just read
+    //return: 1 if the file was valid, 0 if not (an error is printed)
 
-// Looks for sku in the list. Returns its position, or -1 if not there.
-static int findSku(SkuTotals *list, int numSkus, const char *sku)
-{
-    int i;
+    unsigned int count;
+    if (!readHeader(in, &count)){
+        fprintf(stderr, "Error: binary file has a missing or bad header\n");
+        return 0;
+    }
 
-    for (i = 0; i < numSkus; i++) {
-        if (strcmp(list[i].sku, sku) == 0) {
-            return i;
+    for (unsigned int i = 0; i < count; i++){
+        Record rec;
+        if (!readRecord(in, &rec)){
+            fprintf(stderr, "Error: binary file is corrupt (record %u)\n", i + 1);
+            return 0;
         }
+        if (!addToArray(arr, rec)){
+            free(rec.sku);
+            free(rec.note);
+            fprintf(stderr, "Error: out of memory\n");
+            return 0;
+        }
+    }
+
+    //the header count has to match what is in the file
+    if (fgetc(in) != EOF){
+        fprintf(stderr, "Error: binary file is corrupt (more data than the header says)\n");
+        return 0;
+    }
+    return 1;
+}
+
+void initArray(RecordArray *arr){
+    //purpose: start an empty array
+    //variables: arr - the array
+    //return: nothing
+
+    (*arr).records = NULL;
+    (*arr).count = 0;
+    (*arr).capacity = 0;
+}
+
+int addToArray(RecordArray *arr, Record rec){
+    //purpose: add a record, doubling the array with realloc when it is full
+    //variables: arr - the array
+    //           rec - record to add (the array takes over its sku and note)
+    //           newCap - new capacity
+    //           bigger - the realloc'd array
+    //return: 1 if added, 0 if realloc failed (the old array is still valid)
+
+    if ((*arr).count == (*arr).capacity){
+        int newCap;
+        if ((*arr).capacity == 0){
+            newCap = INIT_SIZE;
+        }
+        else{
+            newCap = (*arr).capacity * 2;
+        }
+        //use a temp so the old array isn't lost if realloc fails
+        Record *bigger = realloc((*arr).records, newCap * sizeof(Record));
+        if (bigger == NULL){
+            return 0;
+        }
+        (*arr).records = bigger;
+        (*arr).capacity = newCap;
+    }
+    (*arr).records[(*arr).count] = rec;
+    (*arr).count++;
+    return 1;
+}
+
+void freeArray(RecordArray *arr){
+    //purpose: free every record's strings and the array
+    //variables: arr - the array
+    //           i - index of the record
+    //return: nothing
+
+    for (int i = 0; i < (*arr).count; i++){
+        free((*arr).records[i].sku);
+        free((*arr).records[i].note);
+    }
+    free((*arr).records);
+    initArray(arr);
+}
+
+int eventType(Record *rec){
+    //purpose: get IN, OUT, ADJ or ALERT out of the event byte
+    //variables: rec - the record
+    //return: the event type (0 to 3)
+
+    return (*rec).even & TYPE_BITS;
+}
+
+int isFlagged(Record *rec){
+    //purpose: check the flagged for review bit
+    //variables: rec - the record
+    //return: 1 if flagged, 0 if not
+
+    return ((*rec).even & FLAG_BIT) != 0;
+}
+
+int runCount(Record *rec){
+    //purpose: how many events this record stands for
+    //variables: rec - the record
+    //return: the count in the first note byte for a run, otherwise 1
+
+    if (((*rec).even & RUN_BIT) != 0){
+        return (unsigned char)(*rec).note[0];
+    }
+    return 1;
+}
+
+int parseType(char *text){
+    //purpose: turn the -e argument into an event type
+    //variables: text - the argument
+    //return: IN, OUT, ADJ or ALERT, or -1 if it isn't one of them
+
+    if (strcmp(text, "IN") == 0){
+        return IN;
+    }
+    if (strcmp(text, "OUT") == 0){
+        return OUT;
+    }
+    if (strcmp(text, "ADJ") == 0){
+        return ADJ;
+    }
+    if (strcmp(text, "ALERT") == 0){
+        return ALERT;
     }
     return -1;
 }
 
-/* Adds a new SKU (with totals of 0) to the end of the list.
- * Makes the list bigger with realloc when it is full.
- * Returns the position of the new SKU, or -1 if out of memory. */
-static int addSku(SkuTotals **list, int *numSkus, int *capSkus, const char *sku)
-{
-    int newCap;
-    SkuTotals *bigger;
+int parseTop(char *text){
+    //purpose: turn the -t argument into a number
+    //variables: text - the argument
+    //           value - the number so far
+    //           i - index into the text
+    //return: the number (1 or more), or -1 if it isn't a positive whole number
 
-    if (*numSkus == *capSkus) {
-        if (*capSkus == 0) {
-            newCap = INIT_SIZE;
-        } else {
-            newCap = *capSkus * 2;
-        }
-        bigger = realloc(*list, newCap * sizeof(SkuTotals));
-        if (bigger == NULL) {
+    long value = 0;
+    if (text[0] == '\0'){
+        return -1;
+    }
+    for (int i = 0; text[i] != '\0'; i++){
+        if (text[i] < '0' || text[i] > '9'){
             return -1;
         }
-        *list = bigger;
-        *capSkus = newCap;
-    }
-
-    strcpy((*list)[*numSkus].sku, sku);
-    (*list)[*numSkus].net = 0;
-    (*list)[*numSkus].moved = 0;
-    *numSkus = *numSkus + 1;
-    return *numSkus - 1;
-}
-
-static void swapTotals(SkuTotals *a, SkuTotals *b)
-{
-    SkuTotals temp;
-
-    temp = *a;
-    *a = *b;
-    *b = temp;
-}
-
-/* Says whether a should be placed before b.
- * Returns 1 if yes, 0 if no. */
-static int comesBefore(const SkuTotals *a, const SkuTotals *b, int mode)
-{
-    if (mode == BY_NAME) {
-        return strcmp(a->sku, b->sku) < 0;
-    }
-
-    // BY_MOVED: bigger number first
-    if (a->moved != b->moved) {
-        return a->moved > b->moved;
-    }
-    // same number: A to Z
-    return strcmp(a->sku, b->sku) < 0;
-}
-
-/* Splits list[low..high] around a pivot.
- * Everything that comes before the pivot ends up on its left,
- * everything else on its right.
- * Returns the final position of the pivot. */
-static int partition(SkuTotals *list, int low, int high, int mode)
-{
-    int middle = low + (high - low) / 2;
-    int i = low;     // where the next "before the pivot" item goes
-    int j;
-
-    // use the middle item as the pivot and move it to the end
-    swapTotals(&list[middle], &list[high]);
-
-    for (j = low; j < high; j++) {
-        if (comesBefore(&list[j], &list[high], mode)) {
-            swapTotals(&list[i], &list[j]);
-            i++;
+        value = value * 10 + (text[i] - '0');
+        if (value > 1000000){
+            value = 1000000;    //more than there could ever be, stop growing
         }
     }
-
-    // put the pivot between the two groups
-    swapTotals(&list[i], &list[high]);
-    return i;
-}
-
-// Quicksort: sorts list[low..high]
-static void quickSort(SkuTotals *list, int low, int high, int mode)
-{
-    int pivotPos;
-
-    if (low >= high) {
-        return;          // 0 or 1 items: already sorted
+    if (value < 1){
+        return -1;
     }
-
-    pivotPos = partition(list, low, high, mode);
-    quickSort(list, low, pivotPos - 1, mode);
-    quickSort(list, pivotPos + 1, high, mode);
+    return (int)value;
 }
 
-/* Writes the report to out.
- * filter: IN/OUT/ADJ/ALERT to keep only that type, -1 for all.
- * topN: most "Top items" lines to print, -1 for all.
- * Returns 0 if ok, -1 if memory ran out. */
-int printReport(const RecordArray *arr, FILE *out, int filter, long topN)
-{
-    long total = 0;
-    long alerts = 0;
-    long flagged = 0;
-    SkuTotals *list = NULL;
-    int numSkus = 0;
-    int capSkus = 0;
-    int limit;
-    int k;
-    size_t i;
+int compareSku(const void *a, const void *b){
+    //purpose: qsort compare for records, alphabetical by sku
+    //variables: a, b - the records
+    //return: <0, 0 or >0 like strcmp
 
-    for (i = 0; i < arr->count; i++) {
-        const Record *r = &arr->recs[i];
-        int type = r->even & EV_TYPE_MASK;
-        long n;          // events this record stands for
-        long q;          // quantity (can be negative)
-        long amount;     // quantity without the sign
+    const Record *ra = a;
+    const Record *rb = b;
+    return strcmp((*ra).sku, (*rb).sku);
+}
 
-        // -e filter: skip other event types
-        if (filter >= 0 && type != filter) {
+int compareTotal(const void *a, const void *b){
+    //purpose: qsort compare for items, biggest total first, ties alphabetical
+    //variables: a, b - the items
+    //return: <0 if a goes first, >0 if b goes first
+
+    const Item *ia = a;
+    const Item *ib = b;
+    if ((*ia).total > (*ib).total){
+        return -1;
+    }
+    if ((*ia).total < (*ib).total){
+        return 1;
+    }
+    return strcmp((*ia).sku, (*ib).sku);
+}
+
+int buildItems(RecordArray *arr, int type, Item **items, int *count){
+    //purpose: add up net stock and total moved for each sku in one pass
+    //         (records are sorted by sku first, so each sku is one block)
+    //variables: arr - the records (gets sorted)
+    //           type - only count this event type, or ALL_TYPES
+    //           items - new array of items, alphabetical by sku
+    //           count - number of items
+    //           capacity - size of the items array
+    //           i - index of the record
+    //           rec - the record
+    //           amount - quantity times run count
+    //           cur - the item for this record's sku
+    //return: 1 if done, 0 if malloc failed
+
+    *items = NULL;
+    *count = 0;
+    int capacity = 0;
+
+    qsort((*arr).records, (*arr).count, sizeof(Record), compareSku);
+
+    for (int i = 0; i < (*arr).count; i++){
+        Record *rec = &(*arr).records[i];
+        if (type != ALL_TYPES && eventType(rec) != type){
             continue;
         }
 
-        n = eventCount(r);
-        total = total + n;
-        if (type == ALERT) {
-            alerts = alerts + n;
-        }
-        if ((r->even & EV_FLAG_BIT) != 0) {
-            flagged = flagged + n;
-        }
-
-        // find this SKU, or add it
-        k = findSku(list, numSkus, r->sku);
-        if (k == -1) {
-            k = addSku(&list, &numSkus, &capSkus, r->sku);
-            if (k == -1) {
-                free(list);
-                return -1;
+        //new sku: start a new item
+        if (*count == 0 || strcmp((*items)[*count - 1].sku, (*rec).sku) != 0){
+            if (*count == capacity){
+                int newCap;
+                if (capacity == 0){
+                    newCap = INIT_SIZE;
+                }
+                else{
+                    newCap = capacity * 2;
+                }
+                Item *bigger = realloc(*items, newCap * sizeof(Item));
+                if (bigger == NULL){
+                    free(*items);
+                    *items = NULL;
+                    *count = 0;
+                    return 0;
+                }
+                *items = bigger;
+                capacity = newCap;
             }
+            (*items)[*count].sku = (*rec).sku;
+            (*items)[*count].net = 0;
+            (*items)[*count].total = 0;
+            (*count)++;
         }
 
-        // add the quantity (times n for a collapsed record)
-        q = (signed char)r->quantity;
-        if (q < 0) {
-            amount = -q;
-        } else {
-            amount = q;
+        Item *cur = &(*items)[*count - 1];
+        long long amount = (long long)(signed char)(*rec).quantity * runCount(rec);
+        if (eventType(rec) == IN){
+            (*cur).net = (*cur).net + amount;
+            (*cur).total = (*cur).total + amount;
         }
+        else if (eventType(rec) == OUT){
+            (*cur).net = (*cur).net - amount;
+            (*cur).total = (*cur).total + amount;
+        }
+        else if (eventType(rec) == ADJ){
+            (*cur).net = (*cur).net + amount;
+            (*cur).total = (*cur).total + amount;
+        }
+        //ALERT always has quantity 0, so it changes nothing
+    }
+    return 1;
+}
 
-        if (type == IN) {
-            list[k].net = list[k].net + amount * n;
-            list[k].moved = list[k].moved + amount * n;
-        } else if (type == OUT) {
-            list[k].net = list[k].net - amount * n;
-            list[k].moved = list[k].moved + amount * n;
-        } else {
-            // ADJ keeps its sign (ALERT quantity is always 0)
-            list[k].net = list[k].net + q * n;
-            list[k].moved = list[k].moved + q * n;
+int writeReport(FILE *out, RecordArray *arr, int type, int top){
+    //purpose: write the summary report
+    //variables: out - the report file
+    //           arr - the records
+    //           type - only report this event type, or ALL_TYPES
+    //           top - how many top items to print, or -1 for all
+    //           total, alerts, flagged - event counts (runs count as their size)
+    //           i - index of the record or item
+    //           items, itemCount - totals per sku
+    //return: 1 if written, 0 if malloc failed or there was a write error
+
+    long total = 0;
+    long alerts = 0;
+    long flagged = 0;
+
+    for (int i = 0; i < (*arr).count; i++){
+        Record *rec = &(*arr).records[i];
+        if (type != ALL_TYPES && eventType(rec) != type){
+            continue;
         }
+        total = total + runCount(rec);
+        if (eventType(rec) == ALERT){
+            alerts = alerts + runCount(rec);
+        }
+        if (isFlagged(rec)){
+            flagged = flagged + runCount(rec);
+        }
+    }
+
+    Item *items;
+    int itemCount;
+    if (!buildItems(arr, type, &items, &itemCount)){
+        fprintf(stderr, "Error: out of memory\n");
+        return 0;
     }
 
     fprintf(out, "Total events: %ld\n", total);
     fprintf(out, "Alerts: %ld\n", alerts);
     fprintf(out, "Flagged: %ld\n", flagged);
 
-    quickSort(list, 0, numSkus - 1, BY_NAME);
-    fprintf(out, "Net stock:\n");
-    for (k = 0; k < numSkus; k++) {
-        fprintf(out, "%s %ld\n", list[k].sku, list[k].net);
+    //items are already alphabetical
+    fprintf(out, "\nNet stock:\n");
+    for (int i = 0; i < itemCount; i++){
+        fprintf(out, "%s %lld\n", items[i].sku, items[i].net);
     }
 
-    quickSort(list, 0, numSkus - 1, BY_MOVED);
-    fprintf(out, "Top items:\n");
-    limit = numSkus;
-    if (topN >= 0 && topN < numSkus) {
-        limit = (int)topN;
-    }
-    for (k = 0; k < limit; k++) {
-        fprintf(out, "%s %ld\n", list[k].sku, list[k].moved);
+    qsort(items, itemCount, sizeof(Item), compareTotal);
+    fprintf(out, "\nTop items:\n");
+    for (int i = 0; i < itemCount && (top == -1 || i < top); i++){
+        fprintf(out, "%s %lld\n", items[i].sku, items[i].total);
     }
 
-    free(list);
-    return 0;
+    free(items);
+    return !ferror(out);
 }
