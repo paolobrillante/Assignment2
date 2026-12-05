@@ -11,32 +11,54 @@
 #include <stdio.h>
 #include "sharedInv.h"
 
-#define EV_TYPE_MASK     0x03   /* bits 0-1: IN/OUT/ADJ/ALERT */
-#define EV_FLAG_BIT      0x04   /* bit 2: flagged for review  */
-#define EV_RUN_BIT       0x08   /* bit 3: collapsed run       */
-#define EV_RESERVED_MASK 0xF0   /* bits 4-7: must be zero     */
+//event byte bits (same values as packInv.h)
+#define TYPE_BITS 0x03        //bits 0-1: IN, OUT, ADJ or ALERT
+#define FLAG_BIT 0x04         //bit 2: flagged for review
+#define RUN_BIT 0x08          //bit 3: record holds a run of events
+#define RESERVED_BITS 0xF0    //bits 4-7: must be zero
 
-#define BIN_HEADER_SIZE 8       /* "INVP" + version + count(2) + flag */
+#define ALL_TYPES -1          //no -e filter
 
+//records loaded from the .bin file, grown with realloc
 typedef struct{
-    Record *recs;
-    size_t count;
-    size_t cap;
-} RecordArray;
+    Record *records;
+    int count;
+    int capacity;
+}RecordArray;
 
-/* Reads and checks a .bin file, storing every record in arr.
- * Returns 0 on success.
- * Returns -1 on any error (after printing a message); in that case
- * nothing is left allocated. */
-int loadRecords(const char *path, RecordArray *arr);
+//totals for one sku in the report
+typedef struct{
+    char *sku;          //points at a record's sku, not a copy
+    long long net;      //IN adds, OUT takes away, ADJ as is
+    long long total;    //every quantity added up (how much it moved)
+}Item;
 
-/* Frees every record's sku and note, and the array itself. */
-void freeRecords(RecordArray *arr);
+//reading the binary file
+int loadRecords(FILE *in, RecordArray *arr);
+int readHeader(FILE *in, unsigned int *count);
+int readRecord(FILE *in, Record *rec);
+int readU16(FILE *in, unsigned int *value);
+int readU32(FILE *in, unsigned int *value);
+int readString(FILE *in, int len, char **text);
 
-/* Writes the report to out.
- * filter: IN, OUT, ADJ or ALERT to include only that type, -1 for all.
- * topN:   max number of "Top items" lines, -1 for no limit.
- * Returns 0 on success, -1 if memory ran out. */
-int printReport(const RecordArray *arr, FILE *out, int filter, long topN);
+//the array
+void initArray(RecordArray *arr);
+int addToArray(RecordArray *arr, Record rec);
+void freeArray(RecordArray *arr);
 
-#endif 
+//record helpers
+int eventType(Record *rec);
+int isFlagged(Record *rec);
+int runCount(Record *rec);
+
+//options
+int parseType(char *text);
+int parseTop(char *text);
+
+//report
+int buildItems(RecordArray *arr, int type, Item **items, int *count);
+int compareSku(const void *a, const void *b);
+int compareTotal(const void *a, const void *b);
+int writeReport(FILE *out, RecordArray *arr, int type, int top);
+
+#endif
