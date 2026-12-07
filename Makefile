@@ -1,5 +1,5 @@
 CC     = gcc
-CFLAGS = -Wall -std=c99 
+CFLAGS = -Wall -Wextra -pedantic -std=c99 -g
 
 # group number for the archive name: make tar GROUP=3
 GROUP ?= 1
@@ -39,3 +39,4 @@ clean:
 tar: Makefile sharedInv.h packInv.c packInv.h readInv.c readInv.h main.c design.txt README.md testing/testInv.c testing/logSample.log testing/expectedSample.txt testing/testing.txt
 	tar -czvf A2Group$(GROUP).tar.gz Makefile sharedInv.h packInv.c packInv.h readInv.c readInv.h main.c design.txt README.md testing/testInv.c testing/logSample.log testing/expectedSample.txt testing/testing.txt
 	@echo "Built A2Group$(GROUP).tar.gz"
+	
