@@ -398,6 +398,7 @@ int parseEvent(char *text, unsigned char *event){
         *event = *event | FLAG_BIT;
     }
     return 1;
+}
 
 int parseQuantity(char *text, char *quantity){
     //purpose: turn the quantity field into a signed 8 bit number
@@ -528,7 +529,7 @@ void sortList(List *list){
     while (cur != NULL){
         (*list).tail = cur;
         cur = (*cur).next;
-
+    }
 }
 
 Node *mergeSort(Node *head){
@@ -592,20 +593,71 @@ int sameEvent(Record *a, Record *b){
     //variables: a, b - the records
     //return: 1 if they match, 0 if not
 
-    return 0;
-}
-
-int collapseList(List *list){
-    //purpose: check if two records can be collapsed together
-    //         (same date, event, flag, sku, quantity and note)
-    //variables: a, b - the records
-    //return: 1 if they match, 0 if not
-
+    //timestamp / 86400 is the day, so the time of day doesn't have to match
     return (*a).timestamp / 86400 == (*b).timestamp / 86400
         && (*a).even == (*b).even
         && (*a).quantity == (*b).quantity
         && strcmp((*a).sku, (*b).sku) == 0
         && strcmp((*a).note, (*b).note) == 0;
+}
+
+int collapseList(List *list){
+    //purpose: join matching records that are next to each other into runs
+    //         (up to MAX_RUN each), keeping the earliest timestamp
+    //variables: list - the list
+    //           cur - first node of the run being built
+    //           gone - matching node being absorbed into cur
+    //           last - last node kept, becomes the new tail
+    //           kept - number of nodes left in the list
+    //           run - number of events in the current run
+    //           earliest - earliest timestamp in the current run
+    //           newNote - [count byte][old note]
+    //return: 1 if done, 0 if malloc failed
+
+    Node *cur = (*list).head;
+    Node *last = NULL;
+    int kept = 0;
+
+    while (cur != NULL){
+        int run = 1;
+        unsigned int earliest = (*cur).rec.timestamp;
+
+        //absorb the matching nodes right after cur
+        while ((*cur).next != NULL && run < MAX_RUN && sameEvent(&(*cur).rec, &(*(*cur).next).rec)){
+            Node *gone = (*cur).next;
+            if ((*gone).rec.timestamp < earliest){
+                earliest = (*gone).rec.timestamp;
+            }
+            (*cur).next = (*gone).next;
+            free((*gone).rec.sku);
+            free((*gone).rec.note);
+            free(gone);
+            run++;
+        }
+
+        //a run of 1 stays a normal single event
+        if (run > 1){
+            //run is 2..255 so the count byte is never '\0'
+            char *newNote = malloc(strlen((*cur).rec.note) + 2);
+            if (newNote == NULL){
+                return 0;
+            }
+            newNote[0] = (char)run;
+            strcpy(newNote + 1, (*cur).rec.note);
+            free((*cur).rec.note);
+            (*cur).rec.note = newNote;
+            (*cur).rec.even = (*cur).rec.even | RUN_BIT;
+            (*cur).rec.timestamp = earliest;
+        }
+
+        last = cur;
+        kept++;
+        cur = (*cur).next;
+    }
+
+    (*list).tail = last;
+    (*list).count = kept;
+    return 1;
 }
 
 void writeU16(FILE *out, unsigned int value){
