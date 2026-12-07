@@ -1,0 +1,265 @@
+design.txt
+
+
+Overview:
+---------
+This program is two tools that share one executable (./main). packInv reads a .log text file of inventory events and packs it into a .bin file (an 8 byte header followed by the packed records). readInv reads a .bin file and writes a .log report with the totals, the net stock for each item, and the top items.
+
+main.c checks the command line and picks which tool to run from the input file's extension: a .log input runs packInv and a .bin input runs readInv. The two tools only meet through the binary file, and the binary layout in the spec is the only thing they share, so each one can be tested on its own.
+
+Example:
+
+./main -i inventory.log -o inventory.bin -s -c --> packInv (sort, then collapse)
+./main -i inventory.bin -o report.log -e IN -t 3 --> readInv (only IN events, top 3 items)
+
+inventory.log --> [packInv] --> inventory.bin --> [readInv] --> report.log
+
+If the log has the same event for the same item at 22:14:07, 22:14:15 and 22:14:22 on the same day, -c collapses them into one record with a run count of 3 and keeps the earliest time (22:14:07). readInv then counts that one record as 3 events.
+
+
+File / Module Structure:
+-------------------------------
+sharedInv.h: given and not changed. It has the constants, the Record struct, and the two entry points packInventory and readInventory.
+
+packInv.h/.c: reads and checks the log, builds the linked list, does -s (merge sort) and -c (collapsing runs), and writes the .bin file.
+
+readInv.h/.c: reads and checks the .bin file, stores the records in a realloc'd array, and writes the report (with -e and -t).
+
+main.c: parses the arguments with getopt, handles all usage errors, and then calls one of the two entry points.
+
+testing: testInv.c (module tests), testCli.sh (command line tests), testing.txt (the testing strategy), and the sample log with its expected report.
+
+Every helper function is declared in its module's header instead of being static. This lets the test program call parseDateTime, parseLine, collapseList, etc. directly.
+
+
+Key Decisions:
+-------------------------------
+1. Who parses the command line
+The spec says packInventory(argc, argv) and readInventory(argc, argv) parse the arguments themselves. main also needs to parse them, to know which one to call and to report usage errors.
+
+So main runs getopt over everything, checks every rule in decision 2, prints the usage message if anything is wrong and exits with status 1. main then calls packInventory or readInventory, which set optind = 1 and run getopt again to get their own options (-i -o -s -c for packInv, -i -o -e -t for readInv). They still print an error for an option that belongs to the other tool or a missing -i/-o, so they are safe to call straight from the tests.
+
+The optstring starts with ':' so getopt can tell a missing argument (':') apart from an unknown option ('?'), and opterr is set to 0 so we print our own messages.
+
+
+2. Usage rules checked by main
+main rejects:
+- an unknown option, an option missing its argument, or leftover arguments
+- a missing -i or -o (they are required unless -u is given)
+- an input that doesn't end in .log or .bin (case sensitive, and there must be a name before the dot)
+- a .log input whose output isn't .bin, or that uses -e or -t
+- a .bin input whose output isn't .log, or that uses -s or -c
+- an -e value that isn't exactly IN, OUT, ADJ or ALERT (case sensitive, like the log)
+- a -t value that isn't a whole number of 1 or more
+
+-u prints the usage and exits with status 0 without doing anything else.
+
+Usage errors go to stderr and exit with 1. File errors (can't open, bad header, corrupt .bin) are printed by the modules; since packInventory and readInventory return void, main can't change the exit status for them.
+
+
+3. Reading the log
+Lines are read with fgets into a 1024 byte buffer. The longest valid line is about:
+17 + 1 + 6 + 1 + 64 + 1 + 4 + 1 + 254 = 349 bytes
+
+so anything that doesn't fit in the buffer is malformed. When that happens we skip the rest of the line with fgetc and carry on. (getline isn't in C99.) Both "\n" and "\r\n" line endings are stripped.
+
+The first non-blank line must be exactly the header:
+<datetime>|<event>|<item>|<quantity>|<note>
+
+If it isn't, or the file has no lines, an error is printed and no .bin is written.
+
+Blank lines (empty or only spaces/tabs) are skipped without a message. Malformed lines are skipped and a warning with the line number is printed to stderr, so the user can find them.
+
+
+4. What makes a line malformed
+A line is skipped if:
+- it doesn't have exactly 5 fields (exactly 4 '|'). This means a note can't contain '|' (see Issues)
+- the datetime isn't exactly "dd/mm/yy hh:mm:ss" (two digits each, with those exact separators), or it is an impossible date/time. The month must be 1-12, the day must exist in that month (leap years included), the hour 0-23, and minutes/seconds 0-59. yy means 20yy
+- the event isn't IN, OUT, ADJ or ALERT, optionally followed by ONE '*'. This is case sensitive
+- the sku is empty or longer than 64 characters
+- the quantity isn't an optional '-' followed by digits, or is outside -128..127
+- it is an ALERT with a quantity other than 0 (the spec says ALERTs always have 0)
+- the note is empty or longer than 254 bytes
+
+ie)
+"IN**", "*", "in" --> rejected events
+"+5", " 5", "2.5", "" --> rejected quantities
+
+While reading the quantity we stop adding digits once the value passes 1000, so a very long number can't overflow.
+
+
+5. Timestamps
+The spec's example (11/11/26 22:14:07 --> 1794435247) is in UTC. mktime() uses the computer's local time zone, so on a machine in Pacific time the answer would be off by 7-8 hours.
+
+toUnixTime() works it out by hand instead:
+seconds = days since 1970 * 86400 + hours * 3600 + minutes * 60 + seconds
+
+where the days are counted by adding 365 or 366 for each full year and then the days in each full month. This gives the same answer on any machine, and the result fits in 4 unsigned bytes for every year from 2000 to 2099.
+
+
+6. The "no note" hyphen
+A note of "-" is stored as an empty note: note length 0 and no note bytes. The hyphen only means "no note", so storing it would waste a byte on every record and readInv would have to know about it.
+
+
+7. Linked list (packInv)
+Node = { Record rec; Node *next }
+List = { head, tail, count }
+
+The tail pointer makes adding to the end O(1), so reading n lines is O(n) and the records stay in the same order as the log.
+
+parseLine only points into the line buffer, which gets reused for the next line, so addRecord copies the sku and note onto the heap with copyString (strdup isn't in C99). freeList frees every node and both of its strings. The list is built while parsing and freed after writing, as the spec requires.
+
+
+8. Sorting (-s)
+The list is sorted with merge sort: split it in half with slow/fast pointers, sort both halves, then merge them back together.
+
+This is O(n log n) and needs no extra arrays. It is also stable, because the merge takes from the left list when two timestamps are equal, so events with the same time stay in log order. The tail is found again after sorting since it may have moved.
+
+
+9. Collapsing (-c)
+Two records "match" if they have the same:
+- calendar date (timestamp / 86400, which works because the timestamps are UTC)
+- event byte (type + flag)
+- quantity, sku and note
+
+The spec's example collapses 22:14:07, 22:14:15 and 22:14:22, so the time of day doesn't have to match.
+
+For each node we absorb the matching nodes right after it (up to 255 in total), keep the earliest timestamp, and free the absorbed nodes. If the run has more than 1 event:
+- the run-length bit (0x08) is set in the event byte
+- the note becomes [count byte][old note], so its length goes up by 1
+
+ie)
+300 matching events --> a run of 255 + a run of 45
+256 matching events --> a run of 255 + 1 normal single event
+
+Only records that are next to each other are joined. With -s -c we sort first and then collapse, as the spec says.
+
+The note kept in the Record is exactly the bytes that go in the file (count byte included). Since the count is always 1..255 it is never '\0', so the note is still a normal C string and strlen gives the note length.
+
+
+10. Record count limit
+The header only has 2 bytes for the record count, so there can be at most 65535 records. The limit is checked after collapsing, since the spec says the count is the number of records written, not lines read.
+
+If there are too many we print an error and write nothing, instead of writing a file with the wrong count or cutting records off without telling anyone.
+
+
+11. Writing the .bin
+Every multi-byte number is written one byte at a time using shifts (writeU16, writeU32), so it is big-endian on any machine. We never fwrite a struct, so there is no padding in the file.
+
+The output file is only opened after the log has been read without errors, so a bad log never replaces an old .bin. If a write fails (checked with ferror and fclose), the half-written file is removed.
+
+
+12. Reading the .bin and what counts as corrupt
+The whole file is loaded before the report file is opened, so a corrupt file never produces a report. The file is corrupt if:
+- the header is shorter than 8 bytes, or isn't "INVP", version 1, flag 0
+- any record has a reserved bit (4-7) set (the spec requires this check)
+- a sku length is 0 or more than 64
+- a single event has a note longer than 254
+- a run (bit 3 set) has no count byte, or its count is 0
+- a sku or note has a '\0' byte in it
+- the file ends in the middle of a record, has fewer records than the header says, or has bytes left over after the last record
+
+
+13. Dynamic array (readInv)
+RecordArray = { records, count, capacity }
+
+It starts with INIT_SIZE (5, from sharedInv.h) spaces and doubles with realloc whenever it is full, so adding n records is O(n) overall. The result of realloc goes into a temp pointer first, so if it fails the old array isn't lost and can still be freed.
+
+
+14. The report
+For every record in the filtered set (all records, or only the -e type), let c be the run count (the first note byte if bit 3 is set, otherwise 1). Then:
+Total events += c
+Alerts += c, if the type is ALERT
+Flagged += c, if bit 2 is set
+
+For each sku, with amount = quantity * c:
+net: IN adds amount, OUT subtracts amount, ADJ adds amount (it is already signed), ALERT adds 0
+total: IN, OUT and ADJ all add amount (the spec's 45 + 10 - 2 = 53)
+
+This is done in one pass. The array is sorted by sku with qsort so each sku's records are next to each other, then we walk through it once and start a new Item whenever the sku changes. This also gives the alphabetical order for "Net stock" for free.
+
+The Item array is then sorted with qsort by total (biggest first, ties in alphabetical order so the output is always the same) for "Top items", and -t N prints only the first N. Every sku in the filtered set gets a line in both lists (a sku with only ALERTs shows 0).
+
+The sums use long long. The biggest possible sum is 65535 * 255 * 128, which only just fits in an int, so long long leaves plenty of room.
+
+Format (one space between the sku and the number, and a blank line between sections):
+
+Total events: N
+Alerts: N
+Flagged: N
+
+Net stock:
+SKU number
+...
+
+Top items:
+SKU number
+...
+
+
+15. char quantity
+Record.quantity is a plain char, which is unsigned on some machines (e.g. ARM). Every time we use it as a number we cast it to (signed char) first, so -2 stays -2 everywhere.
+
+
+16. Style
+The program compiles with -Wall -std=c99 with no warnings (and is also clean with -Wextra -pedantic). _POSIX_C_SOURCE is defined at the top of the files that use getopt, because -std=c99 hides the POSIX functions.
+
+
+Complexity:
+------------------------
+packInv reading: O(n), because each line is parsed once and added to the end of the list in O(1) using the tail pointer.
+packInv sort (-s): O(n log n), because it is a merge sort on the linked list.
+packInv collapse (-c): O(n), because each node is either kept or absorbed into the run before it, so it is only looked at once.
+packInv writing: O(n), because it walks the list once.
+readInv loading: O(n) amortised, because the array doubles when it is full instead of growing by one.
+readInv report: O(n log n), because of the two qsorts (records by sku, items by total). After that it is one O(n) pass over the records.
+
+
+Issues and How They Were Solved:
+
+Time zone:
+mktime() uses local time, so on a Pacific time machine the timestamps would be 7-8 hours off from the spec's example. This was fixed by computing the UTC seconds by hand in toUnixTime, which was tested against 1794435247.
+
+
+"Same date" for -c:
+Comparing the whole timestamp would never collapse the spec's example, since the events are at 07, 15 and 22 seconds. We compare timestamp / 86400 (the day) instead.
+
+
+Note vs. field count:
+The spec says the note is the rest of the line, but it also says a line with the wrong number of fields is malformed. We went with exactly 5 fields, because otherwise "too many fields" could never happen.
+
+
+getopt twice:
+main and the modules both parse argv. A second getopt sees nothing unless optind is reset, so each module sets optind = 1 before parsing.
+
+
+getopt and -std=c99:
+-std=c99 hides getopt, which gave an implicit declaration warning. This was fixed by defining _POSIX_C_SOURCE 200809L before the includes.
+
+
+Run count and C strings:
+Putting the count byte in front of the note would break strlen if the count were 0. It can't be, since runs are 2..255, and readInv rejects a count of 0 as corrupt, so notes stay normal strings.
+
+
+Header offsets:
+Our first test read the record count from bytes 6-7. The header is 4 + 1 + 2 + 1 bytes, so the count is actually at bytes 5-6. The program was right and the test was wrong; the test was fixed, and an exact byte comparison with the spec's examples was added so this can't happen again.
+
+
+Plain char quantity:
+On machines where char is unsigned, -2 would read back as 254. This was fixed by casting to signed char every time the quantity is used.
+
+
+More than 65535 records:
+The 2 byte count in the header would wrap around. We check the count after collapsing and refuse to write the file if it is too big.
+
+
+Lines longer than the buffer:
+fgets would split a long line, and the second half would look like a new line. We detect the missing '\n', skip the rest of the line, and mark it as malformed.
+
+
+realloc failure:
+Assigning realloc straight back to records would leak the old array if realloc failed. We use a temp pointer instead.
+
+
+Clobbering output:
+Opening the output before checking the input would leave an empty .bin behind when the log is bad. Nothing is opened for writing until the input has been read and checked.

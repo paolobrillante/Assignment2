@@ -1,0 +1,143 @@
+testing strategy
+================
+
+How to run:
+type 'make test' in your terminal from the main folder (the tests use paths like testing/out/...)
+
+make test builds ./main and testing/testInv, then runs testing/testInv and testing/testCli.sh. Temporary files go in testing/out/, which make test creates.
+make clean removes the programs and testing/out/.
+
+The module tests are in testing/testInv.c. It has its own main and links packInv.o and readInv.o (not main.o), so it only tests the two modules. It calls packInventory and readInventory with argv arrays it builds itself, and also calls the helper functions directly. It exits with status 0 if every check passes and 1 otherwise.
+
+The command line tests are in testing/testCli.sh, which tests ./main itself. Every usage error must exit with status 1 and print the usage, and every valid command must exit with 0 and make its output file.
+
+The "Packed ...", "Warning: line N is malformed" and "Error: ..." messages printed while the tests run are expected. They come from the bad input the tests feed in on purpose.
+
+
+Approach:
+
+1. Unit tests: each parser (date, event, quantity, whole line) is tested with valid values, invalid values, and values on both sides of every limit.
+
+2. Byte-exact tests: the two worked examples in the spec (the single record and the -c example) are written out and compared byte for byte with the hex in the handout, header included. This checks the endianness, field order, event byte bits and note length all at once.
+
+3. Known-answer reports: the report for the given logSample.log was worked out by hand and saved as testing/expectedSample.txt. The report must match it exactly, both from a normal .bin and from a -sc .bin (so runs must count as their size).
+
+4. Corrupt input: a valid .bin is changed one byte at a time (each reserved bit, magic, version, flag, counts, lengths, truncation, extra bytes) and readInv must refuse to make a report every time.
+
+5. Memory: both test programs and ./main were run under valgrind (--leak-check=full) with 0 errors and 0 bytes leaked, including on the error paths.
+
+
+Tests (testing/testInv.c):
+
+1. header:
+   - the exact header is accepted
+   - a short header, a header with no <>, and a data line used as the header are rejected
+   - a missing header or an empty file --> no .bin is made
+   - a header with no lines after it --> a valid file with 0 records
+   - \r\n line endings work
+
+2. dates:
+   - the spec's example = 1794435247 and 01/01/00 = 946684800 (UTC)
+   - 29 Feb on a leap year is ok, 29 Feb on a non leap year is rejected
+   - 31 April, day 0, month 13, hour 24, minute 60 and second 60 are rejected
+   - a one digit day, wrong separators, a 4 digit year and no time are rejected
+
+3. events:
+   - IN/OUT/ADJ/ALERT = 0/1/2/3, OUT* = 0x05, ADJ* = 0x06
+   - "IN**", "*", "out", "SALE" and "*IN" are rejected
+
+4. quantities:
+   - 127, -128 and 0 are ok
+   - 128, -129, a huge number, "", "-", "5a", " 5", "+5" and "2.5" are rejected
+
+5. line parsing:
+   - exactly 5 fields is ok (4 and 6 are rejected)
+   - an empty sku or empty note is rejected, a "-" note is ok
+   - an ALERT must have a quantity of 0
+   - a sku of 64 characters is ok, 65 is rejected
+   - a note of 254 bytes is ok, 255 is rejected
+
+6. blank and malformed lines: a file mixing good lines, blank lines, whitespace lines, garbage, a missing field, a bad time and a 2000 character line keeps only the 2 good lines (including the good line right after the long one).
+
+7. encoding:
+   - the spec's first example matches byte for byte (27 bytes)
+   - a "-" note --> length 0, ADJ* --> 0x06, -2 --> 0xFE
+
+8. collapse:
+   - the spec's -c example matches byte for byte (event 0x09, note 05 03 "sale")
+   - without -c the same log gives 3 records
+   - a change in the flag, quantity, sku, note, date or event each breaks a run
+   - matching records that aren't next to each other stay apart
+   - a run with a "-" note has a 1 byte note (just the count)
+
+9. runs longer than 255:
+   - 300 events --> 255 + 45, each with the earliest timestamp of its own run (the times count down, so the earliest is the last line)
+   - 256 events --> a run of 255 + one single event
+
+10. sorting:
+   - merge sort is ascending and stable (equal times keep their input order), and the tail and count are correct after sorting
+   - -c alone vs -sc: B A A only collapses when it is sorted first
+   - -s writes the oldest record first
+
+11. dynamic array:
+   - the capacity starts at INIT_SIZE and doubles when full
+   - 100 records survive every realloc in order
+   - the array is empty after it is freed
+
+12. report:
+   - the sample log's report == expectedSample.txt (15 records), and also from -sc (13 records)
+   - the spec's example: net 33, total 53
+
+13. -e and -t:
+   - -e OUT and -e ALERT reports: the counts, net and top only include that type, and runs are expanded
+   - -t 2, -t bigger than the list, and 0 records
+
+14. corrupt .bin files: none of these make a report:
+   - each of the 4 reserved bits set
+   - bad INVP, version 2, flag 1
+   - a record count too low or too high
+   - a truncated header, timestamp or note, and an empty file
+   - an extra byte at the end
+   - a sku length of 0 or 65
+   - a run with no count byte, and a run count of 0
+   - a missing file
+
+15. record count limit:
+   - 65536 records --> no .bin is made (also with -sc when nothing can collapse)
+   - 65535 records fit exactly and read back
+   - 70000 identical events with -c --> 275 records, and the report shows 70000
+
+
+Command line tests (testing/testCli.sh):
+
+Valid commands (exit 0, output file made):
+   - pack with no options, -s, -c, -sc combined, and options in any order
+   - read with no options, -e OUT, -t 3, and -e IN -t 1
+   - -u prints the usage and does nothing else, even with other options
+
+Usage errors (exit 1, usage printed):
+   - no arguments, missing -i, missing -o
+   - -i or -t with no argument, an unknown option, an extra argument
+   - an input that isn't .log or .bin, ".LOG" (case sensitive), a file called just ".log"
+   - the wrong output extension both ways
+   - -e or -t with a .log input, -s or -c with a .bin input
+   - a bad -e type, a lower case -e type
+   - -t 0, a negative -t, a -t that isn't a number
+
+
+Why this is enough
+--------------------
+Every rule in the spec has a direct test: the header, each kind of malformed line, every field limit on both sides, the event byte bits, the big-endian layout, -s, -c (including the 255 limit and the earliest timestamp), -s before -c, the 65535 limit, the reserved bit rule, every report line, -e, -t, and every command line restriction.
+
+The spec's own numbers are reproduced exactly (both hex examples, the timestamp, and the 53 total), so our reading of the spec matches the expected output.
+
+packInv and readInv are tested together (pack, then read the report) AND separately (hand-made .bin files for readInv, raw bytes for packInv), so a bug on one side can't be hidden by the same bug on the other.
+
+valgrind covers memory errors and leaks on both the normal and the error paths.
+
+
+Results:
+testInv: 132 checks, 0 failures.
+testCli.sh: 32 checks, 0 failures.
+valgrind: 0 errors, 0 leaks.
+No warnings with -Wall -std=c99 (also clean with -Wextra -pedantic).
